@@ -1,6 +1,6 @@
 [package]
 name = "proxykit"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Proxy parsing, protocol detection, HTTP/HTTPS/SOCKS5 tunnels, checks, VPN bypass and a browser relay"
