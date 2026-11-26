@@ -4,9 +4,10 @@ use futures_util::{stream::FuturesUnordered, StreamExt};
 use tokio::time::Instant;
 
 use crate::{
-    dial::{DialOptions, Dialer, DEFAULT_TIMEOUT},
+    dial::{DialOptions, DEFAULT_TIMEOUT},
     error::{Error, ErrorKind, Result},
     parse::{parse_with, ParseOptions},
+    route::SharedRoute,
     spec::{parse_target, Protocol, Spec},
 };
 
@@ -56,6 +57,12 @@ pub struct Detection {
 /// success. Losing attempts are dropped before return. On failure the error
 /// has kind `Detection` and carries all attempts ([`Error::attempts`]).
 pub async fn detect(spec: &Spec, opts: DetectOptions) -> Result<Detection> {
+    let route = SharedRoute::new(opts.dial.clone());
+    detect_on(spec, opts, &route).await
+}
+
+/// [`detect`] on a route shared with the caller's operation.
+pub(crate) async fn detect_on(spec: &Spec, opts: DetectOptions, route: &SharedRoute) -> Result<Detection> {
     spec.validate()?;
     if spec.protocol != Protocol::Auto {
         return Err(Error::invalid("detect requires Auto; explicit protocols are never overridden"));
@@ -82,11 +89,10 @@ pub async fn detect(spec: &Spec, opts: DetectOptions) -> Result<Detection> {
     let mut running = FuturesUnordered::new();
     for (i, protocol) in candidates.iter().copied().enumerate() {
         let candidate = Spec { protocol, ..spec.clone() };
-        let dial = opts.dial.clone();
         let target = opts.target.clone();
         running.push(async move {
             let begun = Instant::now();
-            let outcome = match Dialer::new(candidate.clone(), dial) {
+            let outcome = match route.dialer(candidate.clone()) {
                 Ok(d) => d.connect_until(&target, Some(deadline)).await.map(drop),
                 Err(e) => Err(e),
             };

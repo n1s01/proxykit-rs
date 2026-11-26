@@ -22,6 +22,12 @@
 //! # Ok(()) }
 //! ```
 //!
+//! **VPN bypass is on by default:** `DialOptions::default()` (and every
+//! function that builds a dialer itself: `check`, `speed_test`, `inspect`,
+//! `detect`, `check_all`) reaches the proxy around VPN/WARP/TUN through a
+//! physical interface. Turn it off only explicitly, through
+//! [`DialOptions::advanced`]; see [`Route`].
+//!
 //! Parsing never performs network I/O. An endpoint without a protocol stays
 //! `Auto` until resolved; dialing never falls back to a direct route.
 //! Cancellation is Rust-native: drop the future, or wrap it in
@@ -44,6 +50,8 @@ mod io;
 mod json;
 mod new;
 mod parse;
+mod platform;
+mod route;
 mod spec;
 mod speed;
 
@@ -52,7 +60,7 @@ pub mod relay;
 pub mod tls;
 
 pub use batch::{check_all, check_stream, BatchOptions, CheckOutcome};
-pub use bypass::{bypass_forward, bypass_supported, BypassOptions};
+pub use bypass::{bypass_forward, BypassOptions};
 pub use check::{check, CheckOptions, CheckResult, SpeedResult};
 pub use detect::{detect, resolve, Attempt, DetectOptions, Detection};
 pub use dial::{DialOptions, Dialer, Forward, ForwardFuture};
@@ -63,6 +71,8 @@ pub use io::{BoxIo, Io, Tunnel};
 pub use json::parse_json;
 pub use new::{new, Options};
 pub use parse::{parse, parse_lines, parse_with, Layout, LineError, ParseOptions};
+pub use platform::{bypass_supported, current_platform, Platform};
+pub use route::{AdvancedDialOptions, Route};
 pub use spec::{Protocol, Spec};
 pub use speed::{speed_test, SpeedTestOptions, SpeedTestResult};
 

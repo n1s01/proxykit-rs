@@ -231,7 +231,18 @@ const SESSION_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 /// A random ten-character session identifier. Panics only if the system
 /// random source fails.
 pub fn new_session() -> String {
-    let mut b = [0u8; 10];
-    getrandom::getrandom(&mut b).expect("gateway: system random source");
-    b.iter().map(|v| SESSION_ALPHABET[*v as usize % SESSION_ALPHABET.len()] as char).collect()
+    // Bytes at or above the largest multiple of the alphabet size are
+    // rejected, so every character is equally likely.
+    const LIMIT: usize = 256 - 256 % SESSION_ALPHABET.len();
+    let mut out = String::with_capacity(10);
+    let mut buf = [0u8; 16];
+    while out.len() < 10 {
+        getrandom::getrandom(&mut buf).expect("gateway: system random source");
+        for &c in &buf {
+            if (c as usize) < LIMIT && out.len() < 10 {
+                out.push(SESSION_ALPHABET[c as usize % SESSION_ALPHABET.len()] as char);
+            }
+        }
+    }
+    out
 }

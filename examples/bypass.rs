@@ -29,7 +29,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             other => proxy = Some(other.to_string()),
         }
     }
-    println!("bypass supported: {}", proxykit::bypass_supported());
+    let platform = proxykit::current_platform();
+    println!(
+        "proxykit bypass check: {}/{}, supported={}, socket={:?}, routes={:?}",
+        platform.os,
+        std::env::consts::ARCH,
+        platform.bypass,
+        platform.socket_option,
+        platform.route_table
+    );
+    for note in &platform.notes {
+        println!("  note: {note}");
+    }
     let bound = proxykit::bypass_forward(opts.clone())?;
 
     let normal = public_ip(&Forward::system()).await;
@@ -47,7 +58,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let spec = proxykit::parse(&raw)?;
         let info = proxykit::inspect(&spec, InspectOptions {
             target: "web.telegram.org:443".into(),
-            dial: DialOptions { bypass: Some(opts), ..Default::default() },
+            // Bypass is the default; opts only pins --iface.
+            dial: DialOptions { bypass: opts, ..Default::default() },
             ..Default::default()
         })
         .await?;

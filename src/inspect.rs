@@ -13,10 +13,11 @@ use tokio::time::Instant;
 
 use crate::{
     check::{ser_nanos, ser_time, CheckOptions},
-    detect::{detect, DetectOptions},
+    detect::{detect_on, DetectOptions},
     dial::{DialOptions, Dialer},
     error::{BoxError, Error, ErrorKind, Result, Stage},
     http::HttpClient,
+    route::SharedRoute,
     spec::{Protocol, Spec},
 };
 
@@ -86,8 +87,8 @@ pub struct Info {
     pub target: String,
     #[serde(serialize_with = "ser_time")]
     pub started_at: SystemTime,
-    /// One tunnel to the target: TCP to the proxy, proxy TLS, authentication
-    /// and CONNECT. Other discovery attempts and the lookup are excluded.
+    /// One fresh tunnel to the target: TCP to the proxy, proxy TLS,
+    /// authentication and CONNECT. Discovery and the lookup are excluded.
     #[serde(serialize_with = "ser_nanos")]
     pub latency: Duration,
     #[serde(flatten)]
@@ -101,15 +102,17 @@ pub struct Info {
 }
 
 /// Resolves the protocol when it is `Auto`, measures tunnel latency to
-/// `opts.target` and looks up the exit country. An error means no tunnel to
+/// `opts.target` and looks up the exit country. Discovery and the measurement
+/// share one route (VPN bypass by default). An error means no tunnel to
 /// the target could be opened.
 pub async fn inspect(spec: &Spec, opts: InspectOptions) -> Result<Info> {
     if spec.protocol != Protocol::Auto {
         return Dialer::new(spec.clone(), opts.dial.clone())?.inspect(opts).await;
     }
     let started = Instant::now();
-    let mut info = Info::new(spec.clone(), &opts.target);
-    let found = detect(
+    let started_at = SystemTime::now();
+    let route = SharedRoute::new(opts.dial.clone());
+    let found = detect_on(
         spec,
         DetectOptions {
             target: opts.target.clone(),
@@ -117,15 +120,13 @@ pub async fn inspect(spec: &Spec, opts: InspectOptions) -> Result<Info> {
             timeout: opts.timeout,
             dial: opts.dial.clone(),
         },
+        &route,
     )
     .await?;
-    let dialer = Dialer::new(found.proxy.clone(), opts.dial.clone())?;
-    info.proxy = found.proxy.clone();
-    // The winning attempt already is one clean tunnel to the target.
-    if let Some(a) = found.attempts.iter().find(|a| a.protocol == found.proxy.protocol) {
-        info.latency = a.duration;
-    }
-    dialer.geo(&mut info, &opts).await?;
+    // Measure latency on a fresh tunnel, as Dialer::inspect does: discovery
+    // attempts race each other on the same proxy and are not comparable.
+    let mut info = route.dialer(found.proxy)?.inspect(opts).await?;
+    info.started_at = started_at;
     info.duration = started.elapsed();
     Ok(info)
 }

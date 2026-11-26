@@ -22,9 +22,10 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 
 use crate::{
-    bypass::{bypass_forward, BypassOptions},
+    bypass::BypassOptions,
     error::{Error, ErrorKind, Result, Stage},
     io::{BoxIo, Io, Tunnel},
+    route::{build_route, AdvancedDialOptions, Route},
     spec::{parse_target, Protocol, Spec},
     tls,
 };
@@ -34,8 +35,9 @@ pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Future returned by a [`Forward`] dialer.
 pub type ForwardFuture = Pin<Box<dyn Future<Output = io::Result<BoxIo>> + Send>>;
 
-/// Opens only the TCP connection to the proxy (`host:port`). Inject interface
-/// binding, DNS policy, tracing or test transports here. Dropping the future
+/// Opens only the TCP connection to the proxy (`host:port`). Used through
+/// [`AdvancedDialOptions::forward`] to inject DNS policy, tracing or test
+/// transports, which switches the default VPN bypass off. Dropping the future
 /// must abort the attempt.
 #[derive(Clone)]
 pub struct Forward(Arc<dyn Fn(String) -> ForwardFuture + Send + Sync>);
@@ -53,7 +55,8 @@ impl Forward {
         }))
     }
 
-    /// The default: the operating system route, TCP_NODELAY and 30 s keepalive.
+    /// The operating system route (through any VPN), TCP_NODELAY and 30 s
+    /// keepalive: what `advanced.disable_bypass` uses.
     pub fn system() -> Forward {
         Forward::new(|addr: String| async move {
             let stream = TcpStream::connect(addr).await?;
@@ -79,20 +82,23 @@ pub(crate) fn tune_tcp(stream: &TcpStream) {
     let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
 }
 
-/// Proxy connection setup and proxy-side TLS.
+/// The connection to the proxy and proxy-side TLS. The default value is the
+/// recommended configuration: 10 s setup timeout, VPN bypass on, standard
+/// certificate verification. See [`Route`] for how the route is chosen.
 #[derive(Clone, Debug, Default)]
 pub struct DialOptions {
     /// Bounds the entire setup: TCP, proxy TLS, authentication and CONNECT.
     /// `None` uses 10 seconds. Returned tunnels have no imposed deadline.
     pub timeout: Option<Duration>,
-    /// Opens the TCP connection to the proxy. `None` uses the system route.
-    pub forward: Option<Forward>,
-    /// Routes the connection to the proxy through a physical interface,
-    /// around VPN/WARP tunnels. Mutually exclusive with `forward`.
-    pub bypass: Option<BypassOptions>,
     /// TLS to HTTPS proxies (not to the target). `None` verifies against the
-    /// bundled Mozilla roots. ALPN is always forced to `http/1.1`.
+    /// bundled Mozilla roots and resumes sessions across tunnels. ALPN is
+    /// always forced to `http/1.1`.
     pub tls: Option<Arc<ClientConfig>>,
+    /// Tunes the default VPN bypass route. The default value is right for
+    /// almost everyone. It cannot switch bypass off; see `advanced`.
+    pub bypass: BypassOptions,
+    /// Route overrides that turn the default bypass off.
+    pub advanced: AdvancedDialOptions,
 }
 
 /// A resolved, configured proxy. Cheap to clone and safe to share between
@@ -105,6 +111,7 @@ pub struct Dialer {
 struct Inner {
     spec: Spec,
     timeout: Duration,
+    route: Route,
     forward: Forward,
     tls: Arc<ClientConfig>,
     server_name: Option<ServerName<'static>>,
@@ -112,33 +119,46 @@ struct Inner {
 
 impl fmt::Debug for Dialer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Dialer").field("spec", &self.inner.spec).field("timeout", &self.inner.timeout).finish()
+        f.debug_struct("Dialer")
+            .field("spec", &self.inner.spec)
+            .field("timeout", &self.inner.timeout)
+            .field("route", &self.inner.route)
+            .finish()
     }
 }
 
 impl Dialer {
-    /// Validates and snapshots a resolved configuration; no network I/O.
+    /// Validates and snapshots a resolved configuration; no network I/O. The
+    /// protocol must be concrete (not `Auto`). With default options the
+    /// connection to the proxy goes around VPN tunnels ([`Route::Bypass`]).
     pub fn new(spec: Spec, opts: DialOptions) -> Result<Dialer> {
+        Dialer::with_route(spec, &opts, || build_route(&opts))
+    }
+
+    /// Validates `spec` and `opts` before asking for the route, so a bad spec
+    /// is reported ahead of route problems however the route is obtained.
+    pub(crate) fn with_route(
+        spec: Spec,
+        opts: &DialOptions,
+        route: impl FnOnce() -> Result<(Forward, Route)>,
+    ) -> Result<Dialer> {
         spec.validate()?;
         if spec.protocol == Protocol::Auto {
             return Err(Error::new(ErrorKind::Unresolved));
         }
         let timeout = opts.timeout.filter(|t| !t.is_zero()).unwrap_or(DEFAULT_TIMEOUT);
-        let forward = match (opts.bypass, opts.forward) {
-            (Some(_), Some(_)) => return Err(Error::invalid("forward and bypass are mutually exclusive")),
-            (Some(bypass), None) => bypass_forward(bypass)?,
-            (None, Some(forward)) => forward,
-            (None, None) => Forward::system(),
-        };
-        let base = opts.tls.unwrap_or_else(tls::default_client_config);
         let server_name = match spec.protocol {
             Protocol::Https => Some(tls::server_name(&spec.host)?),
             _ => None,
         };
+        let (forward, route) = route()?;
+        // A clone shares the session store, so resumption works across tunnels.
+        let base = opts.tls.clone().unwrap_or_else(tls::default_client_config);
         Ok(Dialer {
             inner: Arc::new(Inner {
                 spec,
                 timeout,
+                route,
                 forward,
                 tls: tls::with_alpn(&base, &[b"http/1.1"]),
                 server_name,
@@ -149,6 +169,12 @@ impl Dialer {
     /// The resolved endpoint, including credentials.
     pub fn spec(&self) -> &Spec {
         &self.inner.spec
+    }
+
+    /// How this Dialer reaches its proxy: [`Route::Bypass`] unless
+    /// `DialOptions::advanced` overrode it.
+    pub fn route(&self) -> Route {
+        self.inner.route
     }
 
     /// Opens a tunnel to `target` (`host:port`, IPv6 bracketed), completing

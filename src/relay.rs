@@ -32,7 +32,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
     sync::{OwnedSemaphorePermit, Semaphore},
 };
@@ -203,7 +203,6 @@ async fn connect(state: Arc<State>, mut req: Request<Incoming>, permit: OwnedSem
                 Err(_) => return,
             },
         };
-        // One finished direction closes both sides; no TCP half-close.
         tokio::select! {
             _ = token.cancelled() => {}
             _ = pipe(client, upstream) => {}
@@ -212,16 +211,26 @@ async fn connect(state: Arc<State>, mut req: Request<Incoming>, permit: OwnedSem
     Response::new(http_body_util::Empty::new().map_err(|never| match never {}).boxed())
 }
 
-async fn pipe<A, B>(a: A, b: B)
+/// Copies both ways. The browser finishing its side is passed on as a
+/// half-close and the response keeps flowing; the upstream side ending ends
+/// the tunnel, since waiting for a browser that never closes would pin a
+/// concurrency slot forever.
+async fn pipe<C, U>(client: C, upstream: U)
 where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut ar, mut aw) = tokio::io::split(a);
-    let (mut br, mut bw) = tokio::io::split(b);
+    let (mut cr, mut cw) = tokio::io::split(client);
+    let (mut ur, mut uw) = tokio::io::split(upstream);
+    let to_upstream = async {
+        if tokio::io::copy(&mut cr, &mut uw).await.is_ok() {
+            let _ = uw.shutdown().await;
+        }
+        std::future::pending::<()>().await
+    };
     tokio::select! {
-        _ = tokio::io::copy(&mut ar, &mut bw) => {}
-        _ = tokio::io::copy(&mut br, &mut aw) => {}
+        _ = to_upstream => {}
+        _ = tokio::io::copy(&mut ur, &mut cw) => {}
     }
 }
 

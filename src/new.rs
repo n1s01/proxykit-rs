@@ -1,8 +1,9 @@
 use crate::{
-    detect::{detect, DetectOptions},
+    detect::{detect_on, DetectOptions},
     dial::{DialOptions, Dialer},
     error::Result,
     parse::{parse_with, ParseOptions},
+    route::SharedRoute,
     spec::{Protocol, Spec},
 };
 
@@ -27,18 +28,21 @@ pub async fn new(input: &str, opts: Options) -> Result<Dialer> {
 }
 
 pub(crate) async fn dialer_for(mut spec: Spec, opts: Options) -> Result<Dialer> {
+    // Discovery and the returned Dialer share one route (DNS cache, interface).
+    let route = SharedRoute::new(opts.dial.clone());
     if spec.protocol == Protocol::Auto {
-        spec = detect(
+        spec = detect_on(
             &spec,
             DetectOptions {
                 target: opts.target,
                 candidates: opts.candidates,
                 timeout: opts.dial.timeout,
-                dial: opts.dial.clone(),
+                dial: opts.dial,
             },
+            &route,
         )
         .await?
         .proxy;
     }
-    Dialer::new(spec, opts.dial)
+    route.dialer(spec)
 }

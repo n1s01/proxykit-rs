@@ -11,8 +11,8 @@ use std::{
 use common::*;
 use futures_util::StreamExt;
 use proxykit::{
-    http_body_util::BodyExt, BatchOptions, CheckOptions, DetectOptions, DialOptions, Dialer, ErrorKind, Forward, Geo,
-    GeoLookup, InspectOptions, Options, Protocol, Spec, SpeedTestOptions, Stage,
+    http_body_util::BodyExt, AdvancedDialOptions, BatchOptions, BypassOptions, CheckOptions, DetectOptions, DialOptions,
+    Dialer, ErrorKind, Forward, Geo, GeoLookup, InspectOptions, Options, Protocol, Route, Spec, SpeedTestOptions, Stage,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -187,15 +187,25 @@ async fn batch_preserves_order() {
     let dead = silent_port().await;
     let specs = vec![local(Protocol::Socks5, socks), Spec::new(Protocol::Socks5, "127.0.0.1", dead), local(Protocol::Socks5, socks)];
     let opts = BatchOptions { check: CheckOptions::target(echo.to_string()), concurrency: 2, ..Default::default() };
-    let out = proxykit::check_all(&specs, opts.clone()).await;
+    let out = proxykit::check_all(&specs, opts.clone()).await.unwrap();
     let ok: Vec<bool> = out.iter().map(|o| o.error.is_none()).collect();
     assert_eq!(ok, [true, false, true]);
     assert_eq!(out[1].error.as_ref().unwrap().stage(), Some(Stage::Dial));
     assert_eq!(out[1].result.proxy.port, dead);
 
-    let mut seen: Vec<usize> = proxykit::check_stream(specs, opts).map(|(i, _)| i).collect().await;
+    let mut seen: Vec<usize> = proxykit::check_stream(specs.clone(), opts).unwrap().map(|(i, _)| i).collect().await;
     seen.sort();
     assert_eq!(seen, [0, 1, 2]);
+
+    // A broken route configuration fails the whole batch up front.
+    let bad = BatchOptions {
+        check: CheckOptions::target(echo.to_string()),
+        dial: DialOptions { bypass: BypassOptions { dns: vec!["not-an-ip:53".into()], ..Default::default() }, ..Default::default() },
+        ..Default::default()
+    };
+    let want = if proxykit::bypass_supported() { ErrorKind::Invalid } else { ErrorKind::BypassUnsupported };
+    assert_eq!(proxykit::check_all(&specs, bad.clone()).await.unwrap_err().kind(), want);
+    assert_eq!(proxykit::check_stream(specs, bad).err().unwrap().kind(), want);
 }
 
 #[tokio::test]
@@ -222,7 +232,9 @@ async fn custom_forward_and_http_client() {
         counter.fetch_add(1, Ordering::SeqCst);
         async move { TcpStream::connect(addr).await }
     });
-    let d = Dialer::new(local(Protocol::Socks5, socks), DialOptions { forward: Some(forward), ..Default::default() }).unwrap();
+    let opts = DialOptions { advanced: AdvancedDialOptions { forward: Some(forward), ..Default::default() }, ..Default::default() };
+    let d = Dialer::new(local(Protocol::Socks5, socks), opts).unwrap();
+    assert_eq!(d.route(), Route::Custom);
     let client = d.http_client();
     let resp = client.get(format!("http://{web}/").parse().unwrap()).await.unwrap();
     assert_eq!(resp.status(), 200);
@@ -298,28 +310,142 @@ async fn relay_serves_http_and_connect() {
 }
 
 #[tokio::test]
-async fn bypass_options_are_validated() {
-    let both = DialOptions { forward: Some(Forward::system()), bypass: Some(Default::default()), ..Default::default() };
-    let e = Dialer::new(Spec::new(Protocol::Socks5, "127.0.0.1", 1080), both).unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Invalid);
+async fn default_route_is_bypass() {
+    let echo = echo_server().await;
+    let (socks, _) = socks5_proxy(None).await;
+    let result = Dialer::new(local(Protocol::Socks5, socks), DialOptions::default());
+    if !proxykit::bypass_supported() {
+        // No silent downgrade to the VPN route on an unsupported OS.
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::BypassUnsupported);
+        return;
+    }
+    let d = result.unwrap();
+    assert_eq!(d.route(), Route::Bypass);
+    // Loopback proxies are never bound, so bypass works against local fixtures.
+    assert_echo(&d, &echo.to_string(), b"bypass").await;
+}
 
+#[tokio::test]
+async fn advanced_routes() {
+    let echo = echo_server().await;
+    let (socks, _) = socks5_proxy(None).await;
+    let forward = || Some(Forward::new(|addr: String| TcpStream::connect(addr)));
+    for (name, advanced, want) in [
+        ("disable bypass", AdvancedDialOptions { disable_bypass: true, forward: None }, Route::System),
+        ("custom forward", AdvancedDialOptions { disable_bypass: false, forward: forward() }, Route::Custom),
+        ("forward wins over disable", AdvancedDialOptions { disable_bypass: true, forward: forward() }, Route::Custom),
+    ] {
+        let d = Dialer::new(local(Protocol::Socks5, socks), DialOptions { advanced, ..Default::default() }).unwrap();
+        assert_eq!(d.route(), want, "{name}");
+        assert_echo(&d, &echo.to_string(), name.as_bytes()).await;
+    }
+}
+
+#[tokio::test]
+async fn route_conflicts_are_rejected() {
+    let spec = Spec::new(Protocol::Socks5, "127.0.0.1", 1080);
+    let tuned = BypassOptions { interface: "en0".into(), ..Default::default() };
+    for advanced in [
+        AdvancedDialOptions { forward: Some(Forward::system()), ..Default::default() },
+        AdvancedDialOptions { disable_bypass: true, ..Default::default() },
+    ] {
+        let opts = DialOptions { bypass: tuned.clone(), advanced, ..Default::default() };
+        assert_eq!(Dialer::new(spec.clone(), opts).unwrap_err().kind(), ErrorKind::Invalid);
+    }
+    // A bad spec is reported ahead of route problems.
+    let bad = Spec::new(Protocol::Socks5, "127.0.0.1", 0);
+    let opts = DialOptions { bypass: BypassOptions { dns: vec!["x".into()], ..Default::default() }, ..Default::default() };
+    assert_eq!(Dialer::new(bad, opts).unwrap_err().detail(), Some("port must be in 1..65535"));
+}
+
+#[tokio::test]
+async fn bypass_options_are_validated() {
     if !proxykit::bypass_supported() {
         let e = proxykit::bypass_forward(Default::default()).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::BypassUnsupported);
         return;
     }
-    let bad_dns = proxykit::BypassOptions { dns: vec!["dns.example:53".into()], ..Default::default() };
-    assert_eq!(proxykit::bypass_forward(bad_dns).unwrap_err().kind(), ErrorKind::Invalid);
+    let spec = Spec::new(Protocol::Socks5, "127.0.0.1", 1080);
+    for dns in ["dns.example:53", "1.1.1.1", "1.1.1.1:0"] {
+        let opts = DialOptions { bypass: BypassOptions { dns: vec![dns.into()], ..Default::default() }, ..Default::default() };
+        assert_eq!(Dialer::new(spec.clone(), opts).unwrap_err().kind(), ErrorKind::Invalid, "{dns}");
+    }
 
-    // Loopback proxies are never bound, so bypass works against local fixtures.
+    // A missing interface does not matter for a loopback proxy.
     let echo = echo_server().await;
     let (socks, _) = socks5_proxy(None).await;
-    let d = Dialer::new(local(Protocol::Socks5, socks), DialOptions { bypass: Some(Default::default()), ..Default::default() })
-        .unwrap();
-    assert_echo(&d, &echo.to_string(), b"bypass").await;
+    let pinned = BypassOptions { interface: "proxykit-missing0".into(), ..Default::default() };
+    let d = Dialer::new(local(Protocol::Socks5, socks), DialOptions { bypass: pinned.clone(), ..Default::default() }).unwrap();
+    assert_echo(&d, &echo.to_string(), b"pinned").await;
 
-    let pinned = proxykit::BypassOptions { interface: "definitely-not-an-interface0".into(), ..Default::default() };
+    // Without the interface there is no fallback through the tunnel.
+    let remote = Spec::new(Protocol::Socks5, "192.0.2.1", 1080);
+    let d = Dialer::new(remote, DialOptions { bypass: pinned.clone(), ..Default::default() }).unwrap();
+    let e = d.connect("192.0.2.2:443").await.unwrap_err();
+    assert_eq!((e.kind(), e.stage()), (ErrorKind::NoInterface, Some(Stage::Dial)));
+
     let forward = proxykit::bypass_forward(pinned).unwrap();
     let err = forward.dial("192.0.2.1:9".into()).await.err().expect("unknown interface");
     assert_eq!(proxykit::Error::from(err).kind(), ErrorKind::NoInterface);
+}
+
+#[test]
+fn current_platform_is_consistent() {
+    let p = proxykit::current_platform();
+    assert_eq!(p.os, std::env::consts::OS);
+    assert_eq!(p.bypass, proxykit::bypass_supported());
+    if p.bypass {
+        assert!(!p.socket_option.is_empty() && !p.route_table.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn relay_streams_responses_and_half_closes() {
+    // An origin that sends one event, then waits before the second one.
+    let (l, web) = listen().await;
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(s.read_u8().await.unwrap());
+        }
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+        s.write_all(b"d\r\ndata: first\n\n\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let _ = s.write_all(b"e\r\ndata: second\n\n\r\n0\r\n\r\n").await;
+    });
+    let (socks, _) = socks5_proxy(None).await;
+    let d = Dialer::new(local(Protocol::Socks5, socks), DialOptions::default()).unwrap();
+    let relay = proxykit::relay::start(d, Default::default()).unwrap();
+
+    let mut c = TcpStream::connect(relay.addr()).await.unwrap();
+    c.write_all(format!("GET http://{web}/ HTTP/1.1\r\nHost: {web}\r\n\r\n").as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    let first = tokio::time::timeout(Duration::from_secs(2), async {
+        while !got.windows(11).any(|w| w == b"data: first") {
+            let mut b = [0u8; 256];
+            let n = c.read(&mut b).await.unwrap();
+            assert!(n > 0, "response ended early");
+            got.extend_from_slice(&b[..n]);
+        }
+    })
+    .await;
+    assert!(first.is_ok(), "first event was held back: {:?}", String::from_utf8_lossy(&got));
+
+    // CONNECT: the browser's half-close reaches the target and the reply
+    // still comes back.
+    let (l, upper) = listen().await;
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut all = Vec::new();
+        s.read_to_end(&mut all).await.unwrap();
+        s.write_all(&all.to_ascii_uppercase()).await.unwrap();
+    });
+    let mut c = TcpStream::connect(relay.addr()).await.unwrap();
+    c.write_all(format!("CONNECT {upper} HTTP/1.1\r\nHost: {upper}\r\n\r\nhello").as_bytes()).await.unwrap();
+    c.shutdown().await.unwrap();
+    let mut resp = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut resp)).await.unwrap().unwrap();
+    assert!(resp.starts_with(b"HTTP/1.1 200") && resp.ends_with(b"HELLO"), "{:?}", String::from_utf8_lossy(&resp));
+    relay.close().await;
 }

@@ -5,6 +5,10 @@ Rust-порт Go-библиотеки [`github.com/n1s01/proxykit`](https://gith
 и скорости, обход VPN/WARP и локальный relay для браузера. HTTP CONNECT, HTTPS CONNECT, SOCKS5.
 Async на tokio, TLS на rustls (ring), HTTP на hyper. Без OpenSSL.
 
+> **Обход VPN включён по умолчанию.** `DialOptions::default()` и все функции, которые
+> создают диалер сами (`check`, `speed_test`, `inspect`, `detect`, `check_all`), подключаются
+> к прокси мимо VPN/WARP/TUN. Выключить можно только явно, через `DialOptions::advanced`.
+
 ```text
 строка → proxykit::new → Dialer → TCP-туннель / HTTP-клиент / browser relay
              │             └── check → результат + типизированная ошибка
@@ -46,12 +50,15 @@ async fn main() -> proxykit::Result<()> {
 | `proxykit.Parse`, `ParseWithOptions` | `proxykit::parse`, `parse_with(s, &ParseOptions)` |
 | `ParseJSON`, `ParseLines` | `parse_json`, `parse_lines` |
 | `NewDialer(spec, DialOptions{})` | `Dialer::new(spec, DialOptions::default())` |
+| `DialOptions{Advanced: AdvancedDialOptions{...}}` | `DialOptions { advanced: AdvancedDialOptions { .. }, .. }` |
+| `d.Route()`, `RouteBypass/System/Custom` | `d.route()`, `Route::Bypass/System/Custom` |
+| `CurrentPlatform()`, `BypassSupported()` | `current_platform()`, `bypass_supported()` |
 | `d.DialContext(ctx, "tcp", target)` | `d.connect(target).await` → `Tunnel` (`AsyncRead + AsyncWrite`) |
 | `d.Transport()` + `http.Client` | `d.http_client()` (hyper, HTTP/1.1 + HTTP/2) |
-| `d.Check`, `Check`, `CheckAll` | `d.check`, `check`, `check_all` / `check_stream` |
+| `d.Check`, `Check`, `CheckAll` | `d.check`, `check`, `check_all` / `check_stream` (возвращают `Result`) |
 | `Detect`, `Resolve` | `detect`, `resolve` |
 | `SpeedTest`, `Inspect` | `speed_test`, `inspect` (+ методы `Dialer`) |
-| `BypassOptions`, `BypassDialContext` | `BypassOptions`, `bypass_forward` |
+| `BypassOptions`, `BypassDialContext` | `BypassOptions` (не `Option`), `bypass_forward` |
 | `relay.Start(d, relay.Options{})` | `proxykit::relay::start(d, Default::default())` |
 | `gateway.Nova.Split/Apply/New` | `gateway::NOVA.split/apply/dialer` |
 | `errors.Is(err, ErrAuth)`, `*OpError` | `err.kind() == ErrorKind::Auth`, `err.is(..)`, `err.stage()`, `err.status_code()` |
@@ -74,6 +81,7 @@ async fn main() -> proxykit::Result<()> {
 | `host:port:login:pass`, `login:pass:host:port` | стандартные порядки |
 | `login:pass@host:port`, `host:port@login:pass` | `@` между парами |
 | `[2001:db8::1]@1080` | IPv6 |
+| JSON: строка, объект (порт числом или строкой), кортеж Telethon | `parse_json` |
 | `http://`, `https://`, `socks5://` (`socks`, `socks5h`) | URL с percent-escaping |
 
 ```rust
@@ -117,35 +125,77 @@ let resp = client.get("https://example.com/".parse()?).await?;
 
 ## Маршрут и TLS
 
+| Настройка | Маршрут до прокси | `d.route()` |
+|---|---|---|
+| `DialOptions::default()` | физический интерфейс, мимо VPN | `Route::Bypass` |
+| `DialOptions { bypass: BypassOptions { interface: "en0".into(), .. }, .. }` | то же, с ручным интерфейсом/DNS | `Route::Bypass` |
+| `advanced: AdvancedDialOptions { disable_bypass: true, .. }` | таблица маршрутов ОС (через VPN) | `Route::System` |
+| `advanced: AdvancedDialOptions { forward: Some(f), .. }` | ваш `f` целиком | `Route::Custom` |
+
+`bypass` вместе с `advanced.disable_bypass` или `advanced.forward` даёт `ErrorKind::Invalid`:
+ни одна настройка не перекрывает другую молча.
+
 ```rust
 use std::time::Duration;
-use proxykit::{DialOptions, Forward};
+use proxykit::{AdvancedDialOptions, DialOptions, Forward};
 
 let opts = DialOptions {
     timeout: Some(Duration::from_secs(8)),
-    forward: Some(Forward::new(|addr| tokio::net::TcpStream::connect(addr))),
     tls: Some(my_rustls_config), // TLS к HTTPS-прокси
+    advanced: AdvancedDialOptions {
+        forward: Some(Forward::new(|addr| tokio::net::TcpStream::connect(addr))),
+        ..Default::default()
+    },
     ..Default::default()
 };
 ```
 
+`advanced.forward` открывает только TCP-соединение с прокси: собственный DNS, трассировка,
+тестовый транспорт. Для SOCKS5 имя цели разрешает прокси; имя самого прокси — выбранный маршрут.
+
 `CheckOptions::tls` / `ProxyConnector::with_tls` относятся к целевому серверу.
-По умолчанию сертификаты проверяются по встроенным корням Mozilla (`webpki-roots`);
+По умолчанию сертификаты проверяются по встроенным корням Mozilla (`webpki-roots`),
+TLS-сессии к HTTPS-прокси переиспользуются (resumption);
 для своих CA — `proxykit::tls::client_config_with_roots`.
 
-### Обход VPN и WARP
+### Как работает обход VPN
 
-```rust
-let opts = DialOptions { bypass: Some(proxykit::BypassOptions::default()), ..Default::default() };
-```
+Сокет до прокси привязывается к физическому интерфейсу (Wi-Fi или Ethernet).
+Тем же маршрутом идут `check`, `detect`, `inspect`, `speed_test`, `http_client` и relay.
 
-Как в Go-версии: привязка к физическому интерфейсу (macOS `IP_BOUND_IF`, `en*`;
-Linux `SO_BINDTODEVICE`), DNS через публичные резолверы по тому же интерфейсу
-с переходом на DNS over TLS, параллельные попытки со сдвигом 250 мс, без запасного пути
-через туннель (`ErrorKind::NoInterface`). Loopback не привязывается.
-Проверка на своей машине: `cargo run --example bypass` при включённом VPN.
+- Запасного пути через туннель нет: без физического интерфейса — `ErrorKind::NoInterface`.
+- Имя прокси разрешается через публичные DNS по тому же интерфейсу (системный DNS под VPN
+  может отдавать fake-ip). По умолчанию 1.1.1.1, 8.8.8.8, 77.88.8.8, все опрашиваются
+  одновременно, побеждает первый ответ. Имя всегда абсолютное — search-домены VPN не
+  подставляются. Запрашиваются A и AAAA, IPv4 пробуется первым. Имена, известные только
+  локальному DNS, так не разрешатся: укажите IP или выключите обход. `localhost` — без привязки.
+- Если порт 53 мимо туннеля заблокирован (strict route в sing-box, xray, Clash), те же
+  серверы опрашиваются по DNS over TLS (853); сработавший способ запоминается.
+- Ответы DNS кэшируются на минуту, одновременные запросы одного имени склеиваются в один
+  и не отменяются, если один из ждущих бросил future. Кэш и выбор интерфейса общие для всех
+  диалеров одной операции: `check_all` разрешает каждый хост один раз за пакет,
+  `detect`/`new`/`inspect`/`gateway` — один раз на всех кандидатов.
+- Несколько адресов пробуются параллельно со сдвигом 250 мс.
+- Интерфейс перепроверяется не чаще раза в 2 с. `BypassOptions::interface` закрепляет его
+  по имени (должен быть `up` и `running`). Loopback не привязывается.
+- Туннели отсеиваются по отсутствию MAC и broadcast, TAP и виртуальные коммутаторы — по имени;
+  из оставшихся берётся интерфейс с маршрутом по умолчанию из таблицы маршрутов ОС.
+- Проверка на своей машине: `cargo run --example bypass` при включённом VPN.
+- Для соединений, не связанных с прокси, тот же диалер отдаёт `bypass_forward`.
 
-**Windows пока не поддерживается** (`bypass_supported() == false`, `ErrorKind::BypassUnsupported`).
+### Платформы
+
+Вся разница между ОС — в `src/platform/<os>.rs`; что собрано, возвращает `proxykit::current_platform()`.
+
+| ОС | Обход | Привязка сокета | Ранжирование интерфейсов | Особенности |
+|---|---|---|---|---|
+| macOS | да | `IP_BOUND_IF` / `IPV6_BOUND_IF` | `sysctl NET_RT_DUMP` | физические — `en*`, туннели — `utun*` |
+| Linux | да | `SO_BINDTODEVICE` | `/proc/net/route` | нужен Linux 5.7+ или `CAP_NET_RAW`, иначе `EPERM` |
+| Windows | да | `IP_UNICAST_IF` | `GetIpForwardTable` | host-only адаптеры VirtualBox/Hyper-V отсеиваются по маршруту |
+| остальные | нет | — | — | `Dialer::new` → `ErrorKind::BypassUnsupported`, пока не задан `advanced.disable_bypass` |
+
+Целевые платформы — настольные Windows, macOS и Linux; ios/android компилируются, но не
+поддерживаются. На неподдерживаемой ОС библиотека не переходит молча на маршрут через VPN.
 
 ## Проверки, скорость, информация
 
@@ -159,7 +209,7 @@ let outcomes = proxykit::check_all(&specs, BatchOptions {
     check: CheckOptions::target("target.example:443"),
     concurrency: 16,
     ..Default::default()
-}).await; // порядок сохраняется, у каждого свой error
+}).await?; // Err — только неверный маршрут; порядок сохраняется, у каждого свой error
 
 let speed = proxykit::speed_test(&spec, SpeedTestOptions::url("https://speed.example/10mb")).await?;
 // speed.health.ok, speed.speed.megabits_per_second, speed.speed.complete
@@ -216,7 +266,8 @@ relay.close().await;
 ```
 
 Только `127.0.0.1`, случайный порт, без локальной авторизации, максимум 128 активных
-операций, таймаут заголовков 5 с. `close` закрывает слушатель, запросы и активные туннели.
+операций, таймаут заголовков 5 с. Ответы отдаются по мере прихода (SSE, long polling),
+half-close от браузера в CONNECT передаётся дальше. `close` закрывает слушатель, запросы и активные туннели.
 
 ## Примеры и тесты
 
@@ -232,4 +283,6 @@ cargo run --example bypass -- [--iface en0] [proxy]
 
 Тесты используют реальные локальные сокеты: SOCKS5 с авторизацией и без, HTTP CONNECT,
 HTTPS-прокси с самоподписанным сертификатом, remote DNS, отказ цели, 407, таймауты,
-байты после CONNECT, payload > 64 KiB, статусы и редиректы, speed test, batch, relay, inspect.
+байты после CONNECT, payload > 64 KiB, статусы и редиректы, speed test, batch, relay
+(потоковая отдача, half-close), inspect, маршруты по умолчанию и `advanced`, кэш DNS.
+Loopback-прокси не привязываются, поэтому обход по умолчанию не мешает тестам.

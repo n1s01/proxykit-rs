@@ -127,8 +127,8 @@ pub(crate) struct SpeedLimits {
     pub max_duration: Duration,
 }
 
-/// Tests a resolved proxy with default connection settings. For a custom
-/// route, proxy TLS or VPN bypass, build a [`Dialer`] and use its `check`.
+/// Tests a resolved proxy with default connection settings (VPN bypass on). For another
+/// route or proxy TLS, build a [`Dialer`] and use its `check`.
 pub async fn check(spec: &Spec, opts: CheckOptions) -> Result<CheckResult> {
     Dialer::new(spec.clone(), DialOptions::default())?.check(opts).await
 }

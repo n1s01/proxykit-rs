@@ -73,6 +73,7 @@ fn json_forms() {
         r#"["socks5","host",1080,true,"u","p"]"#,
         r#"["socks5h","host","1080",null,"u","p"]"#,
         r#"{"protocol":"socks5","host":"host","port":1080,"username":"u","password":"p"}"#,
+        r#"{"protocol":"socks5","host":"host","port":"1080","username":"u","password":"p"}"#,
     ] {
         assert_eq!(parse_json(raw, &ParseOptions::default()).unwrap(), want, "{raw}");
     }
@@ -86,6 +87,8 @@ fn json_forms() {
         r#"{"host":"host","port":80,"unknown":true}"#,
         r#"{"host":"host","port":80} {}"#,
         r#"["http","host",80,true,"u","p",7]"#,
+        r#"{"protocol":"http","host":"host","port":"80a"}"#,
+        r#"{"protocol":"http","host":"host"}"#,
     ] {
         assert!(parse_json(raw, &ParseOptions::default()).is_err(), "accepted {raw}");
     }
@@ -106,6 +109,14 @@ fn no_secrets_in_formatting_or_errors() {
     assert_eq!(specs.len(), 2);
     assert_eq!(errs.len(), 1);
     assert_eq!(errs[0].line, 4);
+}
+
+#[test]
+fn parse_lines_ignores_byte_order_mark() {
+    let (specs, errs) = parse_lines("\u{feff}socks5://127.0.0.1:1080\nhttp://127.0.0.1:8080\n", &ParseOptions::default());
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].protocol, Protocol::Socks5);
 }
 
 #[test]

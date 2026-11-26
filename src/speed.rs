@@ -44,7 +44,7 @@ pub struct SpeedTestResult {
 }
 
 /// Checks one proxy and measures throughput from `opts.url` through it, with
-/// default connection settings. For a custom route, proxy TLS or VPN bypass,
+/// default connection settings (VPN bypass on). For another route or proxy TLS,
 /// build a [`Dialer`] and call its `speed_test`.
 pub async fn speed_test(spec: &Spec, opts: SpeedTestOptions) -> Result<SpeedTestResult> {
     Dialer::new(spec.clone(), DialOptions::default())?.speed_test(opts).await

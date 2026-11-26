@@ -142,6 +142,9 @@ impl std::error::Error for LineError {
 pub fn parse_lines(text: &str, opts: &ParseOptions) -> (Vec<Spec>, Vec<LineError>) {
     let mut specs = Vec::new();
     let mut errors = Vec::new();
+    // Editors on Windows prefix UTF-8 files with a byte order mark, which
+    // trim does not remove; it would break the first line.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (i, line) in text.split('\n').enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
